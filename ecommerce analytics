@@ -1,0 +1,284 @@
+"""
+=============================================================
+ Global E-Commerce Sales & Customer Analytics Dashboard
+ Author : Thejas Sharma
+ Dataset: Kaggle - Brazilian E-Commerce (Olist)
+          https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
+=============================================================
+"""
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import seaborn as sns
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score, mean_squared_error
+import warnings
+warnings.filterwarnings('ignore')
+
+plt.style.use('seaborn-v0_8-darkgrid')
+NAVY   = '#1F3864'
+GOLD   = '#C9A84C'
+RED    = '#e74c3c'
+GREEN  = '#2ecc71'
+PURPLE = '#9b59b6'
+COLORS = [NAVY, GOLD, RED, GREEN, PURPLE, '#3498db', '#e67e22', '#1abc9c']
+
+# ─────────────────────────────────────────────
+# 1. LOAD / GENERATE DATA
+# ─────────────────────────────────────────────
+def load_data():
+    """Load Olist dataset or generate synthetic e-commerce data."""
+    try:
+        orders    = pd.read_csv('olist_orders_dataset.csv')
+        items     = pd.read_csv('olist_order_items_dataset.csv')
+        customers = pd.read_csv('olist_customers_dataset.csv')
+        payments  = pd.read_csv('olist_order_payments_dataset.csv')
+        reviews   = pd.read_csv('olist_order_reviews_dataset.csv')
+        df = orders.merge(items, on='order_id') \
+                   .merge(customers, on='customer_id') \
+                   .merge(payments, on='order_id') \
+                   .merge(reviews[['order_id','review_score']], on='order_id', how='left')
+        df['order_date'] = pd.to_datetime(df['order_purchase_timestamp'])
+        print(f"✅ Loaded Olist dataset: {df.shape}")
+        return df
+    except FileNotFoundError:
+        print("⚠️  Olist CSVs not found — generating synthetic e-commerce dataset...")
+        return generate_synthetic()
+
+
+def generate_synthetic():
+    np.random.seed(42)
+    n = 50000
+    regions    = ['North', 'South', 'East', 'West', 'Central']
+    categories = ['Electronics', 'Fashion', 'Home & Garden', 'Sports', 'Books',
+                  'Beauty', 'Toys', 'Automotive']
+    dates = pd.date_range('2022-01-01', '2024-06-30', periods=n)
+    np.random.shuffle(dates)
+
+    df = pd.DataFrame({
+        'order_id':       range(n),
+        'customer_id':    np.random.randint(1, 15000, n),
+        'order_date':     sorted(dates),
+        'region':         np.random.choice(regions, n, p=[0.15, 0.25, 0.20, 0.25, 0.15]),
+        'category':       np.random.choice(categories, n,
+                          p=[0.20, 0.18, 0.14, 0.12, 0.10, 0.10, 0.09, 0.07]),
+        'payment_value':  np.abs(np.random.lognormal(4.2, 0.9, n)),
+        'freight_value':  np.abs(np.random.exponential(18, n)),
+        'review_score':   np.random.choice([1,2,3,4,5], n, p=[0.05,0.07,0.13,0.30,0.45]),
+        'is_returned':    np.random.choice([0,1], n, p=[0.93, 0.07]),
+    })
+    # Inject seasonality
+    df['month'] = df['order_date'].dt.month
+    seasonal = {11: 1.4, 12: 1.5, 6: 1.2, 7: 1.15, 1: 0.85, 2: 0.80}
+    df['payment_value'] *= df['month'].map(seasonal).fillna(1.0)
+    df['revenue'] = df['payment_value'] - df['freight_value']
+    print(f"✅ Synthetic dataset created: {df.shape}")
+    return df
+
+
+# ─────────────────────────────────────────────
+# 2. KPI CALCULATIONS
+# ─────────────────────────────────────────────
+def calculate_kpis(df):
+    df = df.copy()
+    if 'revenue' not in df.columns:
+        df['revenue'] = df.get('payment_value', df.get('price', 100)) - df.get('freight_value', 10)
+    if 'order_date' not in df.columns:
+        df['order_date'] = pd.to_datetime(df.get('order_purchase_timestamp', pd.Timestamp.now()))
+
+    df['year_month'] = df['order_date'].dt.to_period('M')
+    df['year']       = df['order_date'].dt.year
+    df['month']      = df['order_date'].dt.month
+    df['quarter']    = df['order_date'].dt.quarter
+
+    total_revenue   = df['revenue'].sum()
+    total_orders    = df['order_id'].nunique()
+    total_customers = df['customer_id'].nunique()
+    aov             = total_revenue / total_orders
+    avg_review      = df['review_score'].mean() if 'review_score' in df.columns else 0
+    return_rate     = df['is_returned'].mean() * 100 if 'is_returned' in df.columns else 0
+
+    print("\n" + "="*55)
+    print("  📊 KEY PERFORMANCE INDICATORS")
+    print("="*55)
+    print(f"  Total Revenue       : ${total_revenue:>12,.0f}")
+    print(f"  Total Orders        : {total_orders:>12,}")
+    print(f"  Unique Customers    : {total_customers:>12,}")
+    print(f"  Avg Order Value     : ${aov:>12,.2f}")
+    print(f"  Avg Review Score    : {avg_review:>12.2f} / 5")
+    print(f"  Return Rate         : {return_rate:>11.1f}%")
+    print("="*55)
+    return df
+
+
+# ─────────────────────────────────────────────
+# 3. RFM CUSTOMER SEGMENTATION
+# ─────────────────────────────────────────────
+def rfm_segmentation(df):
+    snapshot = df['order_date'].max() + pd.Timedelta(days=1)
+    rfm = df.groupby('customer_id').agg(
+        Recency   = ('order_date',    lambda x: (snapshot - x.max()).days),
+        Frequency = ('order_id',      'nunique'),
+        Monetary  = ('revenue',       'sum')
+    ).reset_index()
+
+    # Score each dimension 1-4
+    rfm['R_score'] = pd.qcut(rfm['Recency'],   4, labels=[4,3,2,1], duplicates='drop').astype(int)
+    rfm['F_score'] = pd.qcut(rfm['Frequency'].rank(method='first'), 4, labels=[1,2,3,4]).astype(int)
+    rfm['M_score'] = pd.qcut(rfm['Monetary'].rank(method='first'),  4, labels=[1,2,3,4]).astype(int)
+    rfm['RFM_score'] = rfm['R_score'] + rfm['F_score'] + rfm['M_score']
+
+    def segment(score):
+        if score >= 10: return 'Champions'
+        elif score >= 8: return 'Loyal Customers'
+        elif score >= 6: return 'Potential Loyalists'
+        elif score >= 4: return 'At-Risk'
+        else: return 'Lost'
+
+    rfm['Segment'] = rfm['RFM_score'].apply(segment)
+    print(f"\n✅ RFM Segmentation complete")
+    print(rfm['Segment'].value_counts().to_string())
+    return rfm
+
+
+# ─────────────────────────────────────────────
+# 4. REVENUE FORECASTING
+# ─────────────────────────────────────────────
+def forecast_revenue(df):
+    monthly = df.groupby('year_month')['revenue'].sum().reset_index()
+    monthly['month_num'] = range(len(monthly))
+    monthly['revenue_smooth'] = monthly['revenue'].rolling(3, min_periods=1).mean()
+
+    # Simple linear trend
+    X = monthly[['month_num']]
+    y = monthly['revenue']
+    lr = LinearRegression()
+    lr.fit(X, y)
+    monthly['trend'] = lr.predict(X)
+
+    # Forecast next 6 months
+    last = monthly['month_num'].max()
+    future_months = pd.DataFrame({'month_num': range(last+1, last+7)})
+    future_months['revenue'] = lr.predict(future_months[['month_num']])
+    future_months['year_month'] = [str(monthly['year_month'].max() + i) for i in range(1,7)]
+
+    r2 = r2_score(y, monthly['trend'])
+    print(f"\n✅ Revenue forecast complete | R² = {r2:.3f}")
+    return monthly, future_months
+
+
+# ─────────────────────────────────────────────
+# 5. VISUALISE DASHBOARD
+# ─────────────────────────────────────────────
+def create_dashboard(df, rfm, monthly, future):
+    fig = plt.figure(figsize=(18, 14))
+    fig.patch.set_facecolor('#F8F9FA')
+    gs = gridspec.GridSpec(3, 3, figure=fig, hspace=0.4, wspace=0.35)
+
+    # Title
+    fig.text(0.5, 0.97, 'GLOBAL E-COMMERCE ANALYTICS DASHBOARD',
+             ha='center', va='top', fontsize=16, fontweight='bold', color=NAVY)
+    fig.text(0.5, 0.945, 'Thejas Sharma  |  Data & Business Analyst',
+             ha='center', va='top', fontsize=10, color='gray')
+
+    # ── 1. Monthly Revenue Trend ──
+    ax1 = fig.add_subplot(gs[0, :2])
+    ax1.plot(range(len(monthly)), monthly['revenue_smooth'], color=NAVY, lw=2.5, label='Actual Revenue')
+    ax1.plot(range(len(monthly)), monthly['trend'], color=GOLD, lw=1.5, linestyle='--', label='Trend Line')
+    future_x = range(len(monthly), len(monthly)+len(future))
+    ax1.plot(future_x, future['revenue'], color=RED, lw=2, linestyle=':', label='6-Month Forecast')
+    ax1.fill_between(future_x, future['revenue']*0.9, future['revenue']*1.1, alpha=0.15, color=RED)
+    ax1.set_title('Monthly Revenue Trend & 6-Month Forecast', fontweight='bold')
+    ax1.set_ylabel('Revenue ($)')
+    ax1.legend(fontsize=9)
+    ax1.set_xticks(range(0, len(monthly), max(1, len(monthly)//8)))
+    step = max(1, len(monthly)//8)
+    ax1.set_xticklabels([str(monthly['year_month'].iloc[i]) for i in range(0, len(monthly), step)],
+                        rotation=30, fontsize=8)
+
+    # ── 2. Revenue by Category ──
+    ax2 = fig.add_subplot(gs[0, 2])
+    if 'category' in df.columns:
+        cat_rev = df.groupby('category')['revenue'].sum().sort_values(ascending=True).tail(8)
+        cat_rev.plot(kind='barh', ax=ax2, color=NAVY)
+        ax2.set_title('Revenue by Category', fontweight='bold')
+        ax2.set_xlabel('Revenue ($)')
+    else:
+        ax2.text(0.5, 0.5, 'Category\ndata not\navailable', ha='center', va='center')
+
+    # ── 3. RFM Segment Distribution ──
+    ax3 = fig.add_subplot(gs[1, 0])
+    seg_counts = rfm['Segment'].value_counts()
+    wedge_colors = [NAVY, GOLD, GREEN, RED, PURPLE][:len(seg_counts)]
+    ax3.pie(seg_counts.values, labels=seg_counts.index, autopct='%1.1f%%',
+            colors=wedge_colors, startangle=90, textprops={'fontsize': 8})
+    ax3.set_title('Customer Segments (RFM)', fontweight='bold')
+
+    # ── 4. Revenue by Region ──
+    ax4 = fig.add_subplot(gs[1, 1])
+    if 'region' in df.columns:
+        reg = df.groupby('region')['revenue'].sum().sort_values(ascending=False)
+        reg.plot(kind='bar', ax=ax4, color=COLORS[:len(reg)], edgecolor='white')
+        ax4.set_title('Revenue by Region', fontweight='bold')
+        ax4.set_ylabel('Revenue ($)')
+        ax4.tick_params(axis='x', rotation=30)
+    else:
+        ax4.text(0.5, 0.5, 'Region\ndata not\navailable', ha='center', va='center')
+
+    # ── 5. RFM Scatter ──
+    ax5 = fig.add_subplot(gs[1, 2])
+    seg_palette = {'Champions': GOLD, 'Loyal Customers': GREEN,
+                   'Potential Loyalists': NAVY, 'At-Risk': RED, 'Lost': 'gray'}
+    for seg, grp in rfm.groupby('Segment'):
+        ax5.scatter(grp['Frequency'], np.log1p(grp['Monetary']),
+                    c=seg_palette.get(seg, 'gray'), label=seg, alpha=0.5, s=15)
+    ax5.set_title('RFM: Frequency vs LTV', fontweight='bold')
+    ax5.set_xlabel('Purchase Frequency')
+    ax5.set_ylabel('Log Monetary Value')
+    ax5.legend(fontsize=7)
+
+    # ── 6. Review Score Distribution ──
+    ax6 = fig.add_subplot(gs[2, 0])
+    if 'review_score' in df.columns:
+        rev_counts = df['review_score'].value_counts().sort_index()
+        bars = ax6.bar(rev_counts.index, rev_counts.values,
+                       color=[RED, RED, GOLD, GREEN, GREEN], edgecolor='white')
+        ax6.set_title('Customer Review Scores', fontweight='bold')
+        ax6.set_xlabel('Review Score (1-5)')
+        ax6.set_ylabel('Count')
+        for bar in bars:
+            ax6.text(bar.get_x()+bar.get_width()/2, bar.get_height()+50,
+                     f'{int(bar.get_height()):,}', ha='center', fontsize=8)
+
+    # ── 7. Monthly Order Volume ──
+    ax7 = fig.add_subplot(gs[2, 1:])
+    monthly_orders = df.groupby('year_month')['order_id'].nunique()
+    ax7.bar(range(len(monthly_orders)), monthly_orders.values, color=NAVY, alpha=0.7, edgecolor='white')
+    ax7.set_title('Monthly Order Volume', fontweight='bold')
+    ax7.set_ylabel('Number of Orders')
+    step2 = max(1, len(monthly_orders)//8)
+    ax7.set_xticks(range(0, len(monthly_orders), step2))
+    ax7.set_xticklabels([str(monthly_orders.index[i]) for i in range(0, len(monthly_orders), step2)],
+                        rotation=30, fontsize=8)
+
+    plt.savefig('ecommerce_dashboard.png', dpi=150, bbox_inches='tight', facecolor='#F8F9FA')
+    plt.close()
+    print("\n📊 Dashboard saved → ecommerce_dashboard.png")
+
+
+# ─────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────
+if __name__ == "__main__":
+    print("\n🚀 E-COMMERCE ANALYTICS DASHBOARD — THEJAS SHARMA")
+    print("="*55)
+    df = load_data()
+    df = calculate_kpis(df)
+    rfm = rfm_segmentation(df)
+    monthly, future = forecast_revenue(df)
+    create_dashboard(df, rfm, monthly, future)
+    print("\n✅ All done! Upload to GitHub and connect to Power BI/Tableau for live dashboard.")
